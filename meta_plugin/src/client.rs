@@ -36,8 +36,9 @@ pub const EXE_VAR: &str = "META_EXE";
 /// The variable holding how many metas run around this program: each meta
 /// sets it one higher than it found it (unset: 0) for all it starts.
 pub const DEPTH_VAR: &str = "META_DEPTH";
-/// The highest [`DEPTH_VAR`] a meta runs with (so 9 nested metas run, the
-/// 10th refuses): no loop of calls goes on past it.
+/// The highest incoming [`DEPTH_VAR`] meta accepts: a meta started with 8
+/// runs what it starts with 9, and one started with 9 refuses (so 9 nested
+/// metas run, the 10th refuses): no loop of calls goes on past it.
 pub const MAX_DEPTH: u32 = 8;
 /// The most a call's Envelope may hold: a bigger one is refused, not cut.
 pub const MAX_ENVELOPE: u64 = 64 << 20;
@@ -77,9 +78,10 @@ impl Meta {
     /// agent's MCP server). As with [`Meta::from_env`], the call inherits
     /// this program's depth, and is an error past [`MAX_DEPTH`].
     pub fn new(exe: impl Into<PathBuf>) -> Result<Self> {
-        if depth()? > MAX_DEPTH {
+        let depth = depth()?;
+        if depth > MAX_DEPTH {
             anyhow::bail!(
-                "Calls back to meta nest more than {MAX_DEPTH} deep: a command calls itself through meta"
+                "{DEPTH_VAR} is {depth}, deeper than the {MAX_DEPTH} meta accepts: a command calls itself through meta"
             );
         }
         Ok(Meta {
@@ -243,7 +245,10 @@ mod tests {
         assert!(call(None).is_ok());
         assert!(call(Some("8")).is_ok());
         let refused = call(Some("9")).unwrap_err().to_string();
-        assert!(refused.contains("nest more than 8 deep"), "{refused}");
+        assert!(
+            refused.contains("deeper than the 8 meta accepts"),
+            "{refused}"
+        );
         assert!(call(Some("x")).is_err());
         let refused = temp_env(&[(EXE_VAR, None)], Meta::from_env)
             .unwrap_err()

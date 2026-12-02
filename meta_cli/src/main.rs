@@ -505,7 +505,6 @@ static STREAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 
 fn main() -> std::process::ExitCode {
     meta_plugin::exit::run(|| {
-        // before `own` starts a thread
         let result = called_back().and_then(|()| {
             if let Err(e) = meta_plugin::process::own() {
                 meta_plugin::out::warn(format!(
@@ -552,7 +551,7 @@ fn called_back() -> Result<()> {
     let depth = depth().and_then(|depth| {
         anyhow::ensure!(
             depth <= MAX_DEPTH,
-            "This run of meta is {depth} calls deep, deeper than {MAX_DEPTH}: a command calls itself through meta"
+            "{DEPTH_VAR} is {depth}, deeper than the {MAX_DEPTH} meta accepts: a command calls itself through meta"
         );
         Ok(depth)
     });

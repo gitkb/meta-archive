@@ -395,24 +395,29 @@ fn a_plugin_calling_meta_back_ends_at_the_deepest_meta() {
     let sandbox = Sandbox::new();
     let root = sandbox.work();
     workspace(&sandbox, &root);
-    // each call logs the depth it was given, calls meta back (stopping
-    // itself at 20, should meta not) and logs how that call ended
-    let (depths, ends) = (root.join("depths"), root.join("ends"));
+    // each probe and call logs the depth it was given; a call calls meta
+    // back (stopping itself at 20, should meta not) and logs how that ended
+    let (probes, depths, ends) = (root.join("probes"), root.join("depths"), root.join("ends"));
     script(
         &root.join("bin/meta-deep"),
         &format!(
             r#"case "$1" in
-  --meta-plugin-info) echo '{{"name":"deep","version":"1","commands":["deep"]}}' ;;
+  --meta-plugin-info) echo "$META_DEPTH" >> "{probes}"; echo '{{"name":"deep","version":"1","commands":["deep"]}}' ;;
   --meta-plugin-exec) echo "$META_DEPTH" >> "{depths}"
     if [ $(wc -l < "{depths}") -lt 20 ]; then "$META_EXE" deep go > /dev/null 2>&1; echo $? >> "{ends}"; fi
     echo '{{"message":"done"}}' > "$META_RESPONSE" ;;
 esac"#,
+            probes = probes.display(),
             depths = depths.display(),
             ends = ends.display()
         ),
     );
     meta(&sandbox, &root, &["deep", "go"]);
-    // 9 metas run a plugin; the 10th ends with 1 before starting one
+    // 9 metas probe and run a plugin; the 10th ends with 1 before either
+    let probed = fs::read_to_string(&probes).unwrap();
+    let mut seen: Vec<_> = probed.lines().collect();
+    seen.dedup();
+    assert_eq!(seen, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
     let logged = fs::read_to_string(&depths).unwrap();
     assert_eq!(
         logged.lines().collect::<Vec<_>>(),
@@ -424,7 +429,14 @@ esac"#,
         ["1", "0", "0", "0", "0", "0", "0", "0", "0"]
     );
     // a refused or unreadable depth is the failed Envelope under --json
-    for (depth, stream) in [("9", false), ("x", true)] {
+    for (depth, stream, said) in [
+        (
+            "9",
+            false,
+            "META_DEPTH is 9, deeper than the 8 meta accepts",
+        ),
+        ("x", true, r#"META_DEPTH is "x", not a number"#),
+    ] {
         let out = sandbox
             .command(env!("CARGO_BIN_EXE_meta"))
             .args([
@@ -445,11 +457,9 @@ esac"#,
         let got = if stream { &line["envelope"] } else { &line };
         assert_eq!(got["success"], false, "{line}");
         let message = got["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("META_DEPTH") || message.contains("deeper than 8"),
-            "{line}"
-        );
+        assert!(message.contains(said), "{line}");
     }
+    assert_eq!(fs::read_to_string(&probes).unwrap(), probed);
     assert_eq!(fs::read_to_string(&depths).unwrap(), logged);
 }
 
