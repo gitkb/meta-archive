@@ -973,7 +973,7 @@ mod tests {
         sandbox.git(&repo, &["config", "uploadpack.allowFilter", "true"]);
         clone("--filter=blob:none", "partial.git");
         sandbox.git(&repo, &["init", "-q", "--bare", ".git/backup.git"]);
-        sandbox.git(&repo, &["init", "-q", "--bare", ".git/b "]);
+        sandbox.git(&repo, &["init", "-q", "--bare", " b"]);
         let url_path = at(tmp).replace('\\', "/");
         let cases = [
             // itself, %-encoded, then another URL git doesn't use
@@ -986,8 +986,8 @@ mod tests {
             ],
             // a bare repo in its .git, named without the suffix
             vec![".git/backup".into()],
-            // one whose name ends in a space
-            vec![".git/b ".into()],
+            // one whose name starts with a space
+            vec![" b".into()],
             // a URL git rewrites to itself
             vec!["https://x.invalid/b".into()],
             // a repo outside that borrows its objects, or borrows from one
@@ -1006,7 +1006,7 @@ mod tests {
             for url in &urls {
                 sandbox.git(&repo, &["config", "--add", "remote.origin.url", url]);
             }
-            if urls[0].starts_with(".git/b") {
+            if [".git/backup", " b"].contains(&urls[0].as_str()) {
                 sandbox.git(&repo, &["push", "-q", "origin", "feat"]);
             }
             let held = repo_holds(
