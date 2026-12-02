@@ -87,7 +87,7 @@ These three run one project at a time, in project-name order (`meta_build` the r
 
 ### Workspace analysis
 
-`meta_query_repos` (`query`) lists the projects that match every condition of a query, with each one's state (branch, dirty, ahead and behind, last commit, build systems):
+`meta_query_repos` (`query`) lists the projects that match every condition of a query, with each one's state (branch, dirty, ahead and behind, unpushed, last commit, build systems):
 
 | Condition | Matches |
 |-----------|---------|
@@ -95,7 +95,7 @@ These three run one project at a time, in project-name order (`meta_build` the r
 | `branch:main` | Projects on that branch |
 | `tag:backend` | Projects with that tag |
 | `ahead:true`, `behind:true` | Projects whose checked-out branch is ahead of or behind its upstream |
-| `has_unpushed:true` | Projects with commits on any ref (any branch, tag or other ref but the stash, checked out or not) that no configured remote had on a branch as of the last fetch; no remote is asked. A project git can't read matches neither `true` nor `false` |
+| `has_unpushed:true` | Projects with commits on any ref (any branch, tag or other ref but the stash, checked out or not) or a detached HEAD that no configured remote had on a branch as of the last fetch; no remote is asked, and a project with no remote counts all its commits. A project git can't read matches neither `true` nor `false` |
 | `modified_in:24h` | Projects with a commit in that time (`30s`, `5m`, `2h`, `1d`, `1w`) |
 | `language:cargo` | Projects with that build system (`cargo`, `npm`, `go`, `make`, `maven`, `gradle`, `python`, `cmake`, `meson`) |
 

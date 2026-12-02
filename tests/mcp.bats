@@ -180,15 +180,17 @@ call() {
 }
 
 @test "meta-mcp has_unpushed, meta_workspace_state and meta context count commits on any ref no remote has" {
-    # r1's main is pushed, its branch topic (not checked out) never was;
-    # r2 and the root have no remote; plain isn't a repository
-    git -C r1 checkout --quiet -b topic
-    echo wip >> r1/README
-    git -C r1 commit --quiet -am wip
-    git -C r1 checkout --quiet main
+    # r1's main is pushed; r2 and the root have no remote; plain isn't a
+    # repository, so it matches neither has_unpushed:true nor false
     mkdir plain
     echo '  plain: {repo: x}' >> .meta.yaml
     names() { sed 1d <<<"$output" | jq -r '[.projects[].name] | join(" ")'; }
+    run call meta_query_repos '{"query":"has_unpushed:false"}'
+    [ "$(names)" = "r1" ]
+    # r1 checks out a branch, topic, that was never pushed
+    git -C r1 checkout --quiet -b topic
+    echo wip >> r1/README
+    git -C r1 commit --quiet -am wip
     run call meta_query_repos '{"query":"has_unpushed:true"}'
     [ "$(names)" = ". r1 r2" ]
     run call meta_query_repos '{"query":"has_unpushed:false"}'
@@ -199,5 +201,11 @@ call() {
     run call meta_workspace_state '{}'
     sed 1d <<<"$output" | jq -e '.unpushed_projects == 3 and .ahead_of_remote == 0'
     run meta context
-    [[ "$output" == *"| r1 | main | clean, 1 unpushed |"* ]]
+    [[ "$output" == *"| r1 | topic | clean, no upstream, 1 unpushed |"* ]]
+    # topic no longer checked out, and a commit only the detached HEAD has
+    git -C r1 checkout --quiet --detach main
+    echo d >> r1/README
+    git -C r1 commit --quiet -am detached
+    run meta context
+    grep -F '| r1 | (detached ' <<<"$output" | grep -qF '| clean, 2 unpushed |'
 }

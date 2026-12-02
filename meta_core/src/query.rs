@@ -191,7 +191,7 @@ impl RepoState {
             has_untracked: flag(RepoStatus::has_untracked),
             ahead: counts.map(|(ahead, _)| ahead),
             behind: counts.map(|(_, behind)| behind),
-            unpushed: crate::git::unpushed::as_of_fetch(path).ok(),
+            unpushed: (refs.as_ref()).and_then(|_| crate::git::unpushed::as_of_fetch(path).ok()),
             last_commit_time,
             last_commit_hash: refs.and_then(|refs| refs.oid),
             last_commit_message,

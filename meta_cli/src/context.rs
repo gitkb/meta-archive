@@ -83,6 +83,7 @@ pub fn handle_context(
                 let mut ctx = RepoContext::from_project(p);
                 let repo_path = root.join(&p.path);
                 let read = |dir| anyhow::Ok((RepoStatus::read(dir)?, Operation::read(dir)?));
+                let unpushed = || meta_core::git::unpushed::as_of_fetch(&repo_path).ok();
                 match read(&repo_path) {
                     Ok((status, operation)) => {
                         ctx.dirty = Some(status.is_dirty());
@@ -101,6 +102,7 @@ pub fn handle_context(
                         ctx.head = status.oid;
                         ctx.upstream = status.upstream;
                         ctx.branch = status.branch;
+                        ctx.unpushed = unpushed();
                     }
                     // a work tree git refuses (`core.bare=true`): its refs,
                     // and no word on its changes
@@ -108,10 +110,10 @@ pub fn handle_context(
                         if let Ok(Some(refs)) = RepoStatus::refs(&repo_path) {
                             ctx.branch = refs.branch;
                             (ctx.ahead, ctx.behind) = refs.ahead_behind.unzip();
+                            ctx.unpushed = unpushed();
                         }
                     }
                 }
-                ctx.unpushed = meta_core::git::unpushed::as_of_fetch(&repo_path).ok();
                 ctx
             })
             .collect()
@@ -440,8 +442,10 @@ fn format_status(r: &RepoContext) -> String {
             parts.push("upstream gone".to_string());
         }
     }
-    if let Some(n) = r.unpushed.filter(|&n| n > 0) {
-        parts.push(format!("{n} unpushed"));
+    match (r.unpushed, r.dirty) {
+        (Some(n), _) if n > 0 => parts.push(format!("{n} unpushed")),
+        (None, Some(_)) => parts.push("unpushed unknown".to_string()),
+        _ => {}
     }
     let base = parts.join(", ");
 
@@ -500,7 +504,7 @@ mod tests {
             upstream_gone: branch.filter(|_| dirty.is_some()).map(|_| false),
             ahead: None,
             behind: None,
-            unpushed: None,
+            unpushed: dirty.map(|_| 0),
             tags: tags.into_iter().map(|s| s.to_string()).collect(),
         }
     }
