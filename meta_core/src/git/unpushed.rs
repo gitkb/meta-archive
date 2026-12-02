@@ -202,7 +202,10 @@ fn local_path(repo: &Path, url: &str) -> Option<Option<PathBuf>> {
     // git reads a file:// URL's path from its first slash, %-decoded
     if let Some(rest) = url.strip_prefix("file://") {
         let path = (rest.find('/')).and_then(|at| decoded(rest.get(at..)?));
-        return Some(path.map(PathBuf::from));
+        // on Windows, /C:/x is C:/x
+        let drive = |p: &String| cfg!(windows) && p.get(2..3) == Some(":");
+        let path = path.map(|p| p.get(usize::from(drive(&p))..).map(PathBuf::from));
+        return Some(path.flatten());
     }
     let host = match url.split_once("://") {
         Some((_, rest)) => rest.split('/').next(),

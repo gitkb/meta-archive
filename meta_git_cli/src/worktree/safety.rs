@@ -947,10 +947,14 @@ mod tests {
             &["clone", "-q", "--bare", "--depth=1", &file, "shallow.git"],
         );
         sandbox.git(&repo, &["init", "-q", "--bare", ".git/backup.git"]);
+        let url_path = at(tmp).replace('\\', "/");
         let cases = [
             // itself, %-encoded, then another URL git doesn't use
             vec![
-                format!("file://localhost{}/%72epo", at(tmp)),
+                format!(
+                    "file://localhost/{}/%72epo",
+                    url_path.trim_start_matches('/')
+                ),
                 "https://x.invalid/a".into(),
             ],
             // a bare repo in its .git, named without the suffix
