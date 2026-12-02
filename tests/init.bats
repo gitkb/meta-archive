@@ -205,7 +205,7 @@ json.dump(s, open(p, 'w'))
 PY
     run "$META_BIN" init skills --update
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Its PreToolUse hook runs any \`agent\` on PATH"* ]]
+    [[ "$output" == *"Its PreToolUse hook is an older meta's"* ]]
     [[ "$output" == *"Hooks:   .claude/settings.json (PreCompact, PreToolUse, SessionStart; Claude Code only)"* ]]
 }
 
@@ -549,7 +549,7 @@ import json
 groups = json.load(open('.claude/settings.json'))['hooks']['PreToolUse']
 assert len(groups) == 1, groups
 commands = [h['command'] for h in groups[0]['hooks']]
-assert commands == ["agent --help 2>/dev/null | grep -q 'Claude Code agent toolkit' && agent guard; exit 0", 'my-own-check'], commands
+assert commands == ["if agent --help 2>/dev/null | grep -q 'Claude Code agent toolkit'; then agent guard || exit 2; fi", 'my-own-check'], commands
 PY
 }
 
