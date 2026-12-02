@@ -196,6 +196,17 @@ pub fn fetched(repo: &Path, refs: &[Ref]) -> Result<Advertised> {
     })
 }
 
+/// How many commits the refs of the repository at `repo` reach that its
+/// configured remotes had on none of their branches at the last fetch;
+/// asks no remote.
+pub fn as_of_fetch(repo: &Path) -> Result<usize> {
+    let refs = refs(repo)?;
+    let covered = fetched(repo, &refs)?.oids;
+    let tips: Vec<&str> = refs.iter().map(|r| r.oid.as_str()).collect();
+    let covered: Vec<&str> = covered.iter().map(String::as_str).collect();
+    Ok(only_here(repo, &tips, &covered)?.len())
+}
+
 /// Where git takes `url` (as `git ls-remote --get-url` gives it) from: the
 /// folder, maybe without its `.git` suffix; None, another host; or why it
 /// can't be told. A name this host has but not as `localhost`, its

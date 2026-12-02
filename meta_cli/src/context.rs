@@ -111,6 +111,7 @@ pub fn handle_context(
                         }
                     }
                 }
+                ctx.unpushed = meta_core::git::unpushed::as_of_fetch(&repo_path).ok();
                 ctx
             })
             .collect()
@@ -248,6 +249,10 @@ pub struct RepoContext {
     pub ahead: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub behind: Option<usize>,
+    /// Commits on any ref (but the stash) that no remote had at the last
+    /// fetch, whatever is checked out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpushed: Option<usize>,
     pub tags: Vec<String>,
 }
 
@@ -406,7 +411,8 @@ fn format_branch(r: &RepoContext) -> String {
 }
 
 /// What a person must know before acting in the repo: an operation stopped
-/// half-way, its changes, and how it stands against its upstream.
+/// half-way, its changes, how it stands against its upstream, and commits
+/// on any ref no remote has.
 fn format_status(r: &RepoContext) -> String {
     let mut parts = Vec::new();
     if let Some(op) = &r.operation {
@@ -433,6 +439,9 @@ fn format_status(r: &RepoContext) -> String {
         } else if r.upstream_gone == Some(true) {
             parts.push("upstream gone".to_string());
         }
+    }
+    if let Some(n) = r.unpushed.filter(|&n| n > 0) {
+        parts.push(format!("{n} unpushed"));
     }
     let base = parts.join(", ");
 
@@ -491,6 +500,7 @@ mod tests {
             upstream_gone: branch.filter(|_| dirty.is_some()).map(|_| false),
             ahead: None,
             behind: None,
+            unpushed: None,
             tags: tags.into_iter().map(|s| s.to_string()).collect(),
         }
     }
