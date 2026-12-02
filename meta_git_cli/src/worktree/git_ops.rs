@@ -831,6 +831,38 @@ fn branch_is_free(repo_path: &Path, branch: &str, describe_holder: bool) -> Resu
     Ok(())
 }
 
+/// The commits on `branch` of the repository at `repo_path` (at `at`, else
+/// its tip) that no other ref there but tracking refs, nor `live`, reaches
+/// (`None`: no such branch); with `delete`, it is deleted if none, the
+/// repository locked (waited for at most that) from reading to deleting.
+pub fn covered_branch(
+    repo_path: &Path,
+    branch: &str,
+    at: Option<&str>,
+    live: &[String],
+    delete: Option<std::time::Duration>,
+) -> Result<Option<Vec<String>>> {
+    use meta_core::git::unpushed;
+    let common = || common_dir(repo_path)?.context("it is not a repository");
+    let _lock =
+        (delete.map(|wait| meta_core::git::RepoLock::take(&common()?, wait))).transpose()?;
+    let full = format!("refs/heads/{branch}");
+    let refs = unpushed::refs(repo_path)?;
+    let Some(tip) = refs.iter().find(|r| r.name == full) else {
+        return Ok(None);
+    };
+    let tip = at.unwrap_or(&tip.oid);
+    let others = (refs.iter()).filter(|r| r.name != full && !r.name.starts_with("refs/remotes/"));
+    let covered: Vec<&str> = (others.map(|r| r.oid.as_str()))
+        .chain(live.iter().map(String::as_str))
+        .collect();
+    let unique = unpushed::only_here(repo_path, &[tip], &covered)?;
+    if delete.is_some() && unique.is_empty() {
+        git_delete_branch_at(repo_path, branch, tip)?;
+    }
+    Ok(Some(unique))
+}
+
 /// Delete a branch, but only if git would let it go (see
 /// [`git_branch_is_free`]) and it still points at `expected`, atomically
 /// through git's ref transaction.
