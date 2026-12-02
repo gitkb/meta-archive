@@ -395,15 +395,17 @@ mod tests {
                     });
                 }
             });
-            let holders = git(&["for-each-ref", "--contains", &sha]);
-            assert!(!holders.is_empty(), "round {i}: no ref holds {sha}");
+            let left = git(&["branch", "--list", "a", "b"]);
+            assert_eq!(left.lines().count(), 1, "round {i}: left {left:?}");
             for branch in ["a", "b"] {
                 let _ = meta_core::git::run(&repo, ["branch", "-D", branch]);
             }
         }
     }
 
-    /// A branch other refs cover is kept while another meta holds the lock.
+    /// A branch other refs cover is kept while another meta holds the lock;
+    /// a symbolic alias of a branch is no cover; rollback keeps a tip only
+    /// its branch holds and deletes one another branch holds.
     #[test]
     fn a_branch_is_kept_while_another_meta_holds_the_lock() {
         let sandbox = meta_plugin::testing::isolated!();
@@ -419,5 +421,22 @@ mod tests {
             branch_fate(&git_dir, "a", wait),
             BranchFate::Deleted
         ));
+        let git = |args: &[&str]| meta_core::git::run(&repo, args).unwrap().trim().to_string();
+        let (head, sha) = (
+            git(&["rev-parse", "HEAD"]),
+            git(&["commit-tree", "HEAD^{tree}"]),
+        );
+        git(&["branch", "a", &sha]);
+        git(&["branch", "b"]);
+        git(&["symbolic-ref", "refs/heads/alias", "refs/heads/a"]);
+        assert!(matches!(
+            branch_fate(&git_dir, "a", wait),
+            BranchFate::Kept(_)
+        ));
+        let roll_back =
+            |b: &str, tip: &str| covered_branch(&git_dir, b, Some(tip), &[], wait).unwrap();
+        assert_eq!(roll_back("a", &sha).map(|left| left.len()), Some(1));
+        assert_eq!(roll_back("b", &head), Some(vec![]));
+        assert_eq!(git(&["branch", "--list", "a", "b"]), "a");
     }
 }

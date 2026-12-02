@@ -121,19 +121,22 @@ impl RepoLock {
             .truncate(false)
             .open(&path);
         let file = open.with_context(|| format!("Cannot open {}", escape_path(&path)))?;
-        let limit = Instant::now() + wait;
+        // A git hook that runs meta again while this is held (say
+        // `reference-transaction` on the delete) waits `wait` and keeps its
+        // branch: safe, so users' hooks stay on.
+        let start = Instant::now();
         while let Err(e) = file.try_lock() {
-            match e {
-                std::fs::TryLockError::WouldBlock if Instant::now() < limit => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                std::fs::TryLockError::WouldBlock => {
-                    anyhow::bail!("another meta is deleting branches in this repository")
-                }
-                std::fs::TryLockError::Error(e) => {
-                    return Err(e).with_context(|| format!("Cannot lock {}", escape_path(&path)))
-                }
+            if let std::fs::TryLockError::Error(e) = e {
+                return Err(e).with_context(|| format!("Cannot lock {}", escape_path(&path)));
             }
+            std::thread::sleep(
+                wait.saturating_sub(start.elapsed())
+                    .min(Duration::from_millis(10)),
+            );
+            anyhow::ensure!(
+                start.elapsed() < wait,
+                "another meta is deleting branches in this repository"
+            );
         }
         Ok(Self { _file: file })
     }
