@@ -611,11 +611,10 @@ fn unsaved_work(
         ));
     }
 
-    // On no ref here: only then are remotes asked (`asked`), and what they
-    // say stays out of the re-check, so a flaky remote can't fail it
+    // On no ref that stays here: only then are remotes asked (`asked`)
     let refs = unpushed::refs(repo)?;
     let here: Vec<&str> = (refs.iter())
-        .filter(|r| !r.name.starts_with("refs/remotes/"))
+        .filter(|r| r.covers && !r.name.starts_with("refs/remotes/"))
         .map(|r| r.oid.as_str())
         .collect();
     let commits = unpushed::only_here(repo, &["HEAD"], &here)?.join("\n");
@@ -930,6 +929,75 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_that_goes_with_the_repo_covers_nothing() {
+        let sandbox = meta_plugin::testing::isolated!();
+        let (repo, _) = pushed_clone(&sandbox);
+        sandbox.git(&repo, &["switch", "-q", "-c", "feat"]);
+        sandbox.git(&repo, &["commit", "-q", "--allow-empty", "-m", "only copy"]);
+        let tmp = repo.parent().unwrap();
+        let shared = tmp.join("shared.git");
+        let at = |dir: &Path| dir.to_str().unwrap().to_string();
+        sandbox.git(
+            tmp,
+            &["clone", "-q", "--bare", "--shared", "repo", "shared.git"],
+        );
+        let file = format!("file://{}", at(&repo));
+        sandbox.git(
+            tmp,
+            &["clone", "-q", "--bare", "--depth=1", &file, "shallow.git"],
+        );
+        sandbox.git(&repo, &["init", "-q", "--bare", ".git/backup.git"]);
+        let cases = [
+            // itself, %-encoded, then another URL git doesn't use
+            vec![
+                format!("file://localhost{}/%72epo", at(tmp)),
+                "https://x.invalid/a".into(),
+            ],
+            // a bare repo in its .git, named without the suffix
+            vec![".git/backup".into()],
+            // a URL git rewrites to itself
+            vec!["https://x.invalid/b".into()],
+            // a repo outside that borrows its objects
+            vec![at(&shared)],
+            // a shallow one: what it has can't be told
+            vec![at(&tmp.join("shallow.git"))],
+        ];
+        let rewrite = format!("url.{}.insteadOf", at(&repo));
+        sandbox.git(&repo, &["config", &rewrite, "https://x.invalid/b"]);
+        for urls in cases {
+            sandbox.git(&repo, &["config", "--unset-all", "remote.origin.url"]);
+            for url in &urls {
+                sandbox.git(&repo, &["config", "--add", "remote.origin.url", url]);
+            }
+            if urls[0] == ".git/backup" {
+                sandbox.git(&repo, &["push", "-q", "origin", "feat"]);
+            }
+            let held = repo_holds(
+                &repo,
+                Some(&unpushed::Asked::new(std::slice::from_ref(&repo))),
+            );
+            let held = held.map(|h| h.join("; "));
+            assert!(
+                held.as_ref().is_ok_and(|h| h.contains("only copy")),
+                "{urls:?}: {held:?}"
+            );
+        }
+        // a graft makes a pushed commit a child of one only here
+        let remote = at(&tmp.join("remote.git"));
+        sandbox.git(&repo, &["remote", "set-url", "origin", &remote]);
+        sandbox.git(&repo, &["push", "-q", "origin", "feat"]);
+        let tree = sandbox.git(&repo, &["write-tree"]);
+        let lone = sandbox.git(&repo, &["commit-tree", "-m", "lone", tree.trim()]);
+        sandbox.git(&repo, &["update-ref", "refs/heads/lone", lone.trim()]);
+        let graft = sandbox.git(&repo, &["rev-parse", "feat", "main", "lone"]);
+        let graft = format!("{}\n", graft.trim().replace('\n', " "));
+        std::fs::write(repo.join(".git/info/grafts"), graft).unwrap();
+        // (a git that dropped grafts sees lone as it is)
+        let held = format!("{:?}", repo_holds(&repo, Some(&unpushed::Asked::default())));
+        assert!(held.contains("grafted") || held.contains("lone"), "{held}");
+    }
+
+    #[test]
     fn repo_holds_counts_every_ref() {
         let sandbox = meta_plugin::testing::isolated!();
         let (repo, _) = pushed_clone(&sandbox);
@@ -1191,6 +1259,13 @@ mod tests {
             &set,
             &["commit", "-q", "--allow-empty", "-m", "detached work"],
         );
+        // pushed, then deleted on the remote unfetched: origin/tmp is stale;
+        // and a ref of this worktree only, deleted with it
+        sandbox.git(&tmp, &["clone", "-q", "--bare", "root", "remote.git"]);
+        sandbox.git(&set, &["remote", "add", "origin", "../remote.git"]);
+        sandbox.git(&set, &["push", "-q", "origin", "HEAD:refs/heads/tmp"]);
+        sandbox.git(&tmp.join("remote.git"), &["branch", "-q", "-D", "tmp"]);
+        sandbox.git(&set, &["update-ref", "refs/worktree/keep", "HEAD"]);
 
         let check = check_worktree_removal(&set).unwrap();
         assert_eq!(

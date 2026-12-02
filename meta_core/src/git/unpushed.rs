@@ -8,7 +8,7 @@ use meta_plugin::process;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How long a remote has to say what it has.
@@ -20,36 +20,59 @@ const CONNECT_SECONDS: u64 = 5;
 pub struct Ref {
     pub oid: String,
     pub name: String,
+    /// Whether it can keep a commit another ref holds once that goes: not
+    /// an alias of another ref, nor a ref of one worktree, gone with it
+    pub covers: bool,
 }
 
 /// Every ref of the repository at `repo`, tracking refs included, but its
 /// stash (a stash is work of its own, counted apart).
 pub fn refs(repo: &Path) -> Result<Vec<Ref>> {
-    let listed = super::run(repo, ["for-each-ref", "--format=%(objectname) %(refname)"])?;
+    let format = "--format=%(objectname) %(refname) %(symref)";
+    let listed = super::run(repo, ["for-each-ref", format])?;
+    let own = ["refs/worktree/", "refs/bisect/", "refs/rewritten/"];
     Ok(listed
         .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(_, name)| *name != "refs/stash")
-        .map(|(oid, name)| Ref {
-            oid: oid.to_string(),
-            name: name.to_string(),
+        .filter_map(|line| {
+            let (oid, rest) = line.split_once(' ')?;
+            let (name, symref) = rest.split_once(' ').unwrap_or((rest, ""));
+            Some(Ref {
+                oid: oid.to_string(),
+                name: name.to_string(),
+                covers: symref.is_empty() && !own.iter().any(|o| name.starts_with(o)),
+            })
         })
+        .filter(|r| r.name != "refs/stash")
         .collect())
 }
 
 /// The commits (`--oneline`) reachable from `tips` and from none of
 /// `covered`, objects the repository at `repo` has. Replace refs don't
-/// apply: one could graft a commit onto history a remote has.
+/// apply: one could graft a commit onto history a remote has. Nor can a
+/// shallow or grafted history tell: there only a tip that is one of
+/// `covered` is, and an error says so of any other.
 pub fn only_here(repo: &Path, tips: &[&str], covered: &[&str]) -> Result<Vec<String>> {
-    let tips = tips.iter().map(|tip| format!("{tip}\n"));
-    let input: String = tips
+    let input: String = (tips.iter().map(|tip| format!("{tip}\n")))
         .chain(covered.iter().map(|oid| format!("^{oid}\n")))
         .collect();
     let args = ["--no-replace-objects", "rev-list", "--oneline", "--stdin"];
-    Ok(with_input(repo, &args, &input)?
-        .lines()
+    let here: Vec<String> = (with_input(repo, &args, &input)?.lines())
         .map(str::to_string)
-        .collect())
+        .collect();
+    if here.is_empty() && !tips.is_empty() {
+        let probe =
+            "rev-parse --is-shallow-repository --path-format=absolute --git-path info/grafts";
+        let probe = super::run(repo, probe.split(' '))?;
+        let mut probe = probe.lines();
+        if probe.next() == Some("true") || probe.next().is_some_and(|g| Path::new(g).exists()) {
+            let tips = super::run(repo, [&["rev-parse"], tips].concat())?;
+            anyhow::ensure!(
+                tips.lines().all(|tip| covered.contains(&tip)),
+                "its history is shallow or grafted: what only it holds can't be told"
+            );
+        }
+    }
+    Ok(here)
 }
 
 /// What the configured remotes of a repository advertise now.
@@ -81,7 +104,7 @@ impl Advertised {
 #[derive(Default)]
 pub struct Asked {
     outside: Vec<PathBuf>,
-    said: Mutex<HashMap<String, Arc<OnceLock<Said>>>>,
+    said: Mutex<HashMap<String, Said>>,
 }
 
 /// What `git ls-remote` printed, or why it can't be told.
@@ -97,39 +120,38 @@ impl Asked {
     }
 }
 
-/// Ask each configured remote of the repository at `repo` which branches
-/// and tags it has, each URL once per `asked`, with no prompt and for at
-/// most [`ASK_SECONDS`]; a remote that is a folder inside `repo` or a
-/// folder of `asked` covers nothing. One that can't be asked is an error
+/// Ask each configured remote of the checkout (or bare repository) at
+/// `repo` which branches and tags it has, each URL once per `asked`, with
+/// no prompt and for at most [`ASK_SECONDS`]. A remote covers nothing when
+/// the URL git uses for it is this host and no repository can be told
+/// there, or is a repository that goes with `repo` or a folder of `asked`
+/// (its git, common or object directory or an alternate is inside one, or
+/// it is `repo`'s own) or is shallow. One that can't be asked is an error
 /// naming it; no remote is nothing advertised.
 pub fn advertised(repo: &Path, asked: &Asked) -> Result<Advertised> {
     let mut outside = asked.outside.clone();
     outside.extend(repo.canonicalize().ok());
-    let (mut said, listed) = (Vec::new(), super::run(repo, ["remote", "-v"])?);
-    let fetch_urls = listed
-        .lines()
-        .filter_map(|l| l.strip_suffix(" (fetch)")?.split_once('\t'));
-    for (name, url) in fetch_urls {
-        let path = local_path(repo, url);
-        if path
-            .as_ref()
-            .is_some_and(|p| outside.iter().any(|o| p.starts_with(o)))
-        {
-            continue;
-        }
-        let key = path.map_or_else(|| url.to_string(), |p| p.display().to_string());
-        let lost = |_| anyhow!("remotes' answers are lost");
-        let cell = asked
-            .said
-            .lock()
-            .map_err(lost)?
+    let own = super::run(repo, ["rev-parse", "--git-common-dir"])?;
+    let own = repo.join(own.trim()).canonicalize()?;
+    let mut said = Vec::new();
+    for name in super::run(repo, ["remote"])?.lines() {
+        let url = super::run(repo, ["ls-remote", "--get-url", "--", name])?;
+        let cant = |why: &str| anyhow!("remote {} can't be asked: {}", escape(name), escape(why));
+        let key = match local_path(repo, url.trim()) {
+            None => url.trim().to_string(),
+            Some(None) => continue,
+            Some(Some(path)) => match judged(&path, &own, &outside) {
+                Ok(Some(key)) => key,
+                Ok(None) => continue,
+                Err(why) => return Err(cant(&format!("{why:#}"))),
+            },
+        };
+        let lines = (asked.said.lock())
+            .map_err(|_| anyhow!("remotes' answers are lost"))?
             .entry(key)
-            .or_default()
+            .or_insert_with(|| ls_remote(repo, name))
             .clone();
-        let lines = cell.get_or_init(|| ls_remote(repo, name)).clone();
-        let lines = lines
-            .map_err(|why| anyhow!("remote {} can't be asked: {}", escape(name), escape(&why)))?;
-        said.push((name.to_string(), lines));
+        said.push((name.to_string(), lines.map_err(|why| cant(&why))?));
     }
     let refs: HashSet<(String, String)> = (said.iter())
         .flat_map(|(_, lines)| lines.lines().filter_map(|l| l.split_once('\t')))
@@ -173,17 +195,82 @@ pub fn fetched(repo: &Path, refs: &[Ref]) -> Result<Advertised> {
     })
 }
 
-/// The folder a remote's URL names, if it is one there (resolved).
-fn local_path(repo: &Path, url: &str) -> Option<PathBuf> {
-    let path = match url.strip_prefix("file://") {
-        Some(path) => PathBuf::from(path),
-        None if Path::new(url).is_absolute() => PathBuf::from(url),
-        None if url.contains("://") || url.split('/').next().is_some_and(|h| h.contains(':')) => {
-            return None
-        }
-        None => repo.join(url),
+/// Where git takes `url` (as `git ls-remote --get-url` gives it) from:
+/// None, another host; Some(None), this host by ssh, with no folder to
+/// tell; otherwise the folder, maybe without its `.git` suffix.
+fn local_path(repo: &Path, url: &str) -> Option<Option<PathBuf>> {
+    // git reads a file:// URL's path from its first slash, %-decoded
+    if let Some(rest) = url.strip_prefix("file://") {
+        let path = (rest.find('/')).and_then(|at| decoded(rest.get(at..)?));
+        return Some(path.map(PathBuf::from));
+    }
+    let host = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next(),
+        // host:path, a colon before any slash (C:\ is a drive)
+        None => (url.split_once(':'))
+            .filter(|(host, _)| host.len() > 1 && !host.contains(['/', '\\']))
+            .map(|(host, _)| host),
     };
-    path.canonicalize().ok()
+    if let Some(host) = host {
+        let host = host.rsplit('@').next().unwrap_or(host);
+        let host = match host.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(v6),
+            None => host.split(':').next().unwrap_or(host),
+        };
+        let name = std::env::var("HOSTNAME").or_else(|_| std::fs::read_to_string("/etc/hostname"));
+        let name = name.unwrap_or_default().trim().to_lowercase();
+        let here = ["localhost", "::1", &name].contains(&host.to_lowercase().as_str());
+        return (here || host.starts_with("127.")).then_some(None);
+    }
+    let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    Some(match url.strip_prefix("~/") {
+        Some(rest) => home().map(|home| Path::new(&home).join(rest)),
+        None if url.starts_with('~') => None,
+        None => Some(repo.join(url)),
+    })
+}
+
+/// `path` with its %XX escapes decoded, if they are and it is text.
+fn decoded(path: &str) -> Option<String> {
+    let (mut bytes, mut rest) = (Vec::new(), path.as_bytes());
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = (b == b'%').then(|| tail.get(..2)).flatten();
+        let byte = hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        bytes.push(byte.unwrap_or(b));
+        rest = tail.get(byte.map_or(0, |_| 2)..).unwrap_or_default();
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The repository git opens at the folder `path` (or `path.git`), as the key
+/// it is asked by, or None when it covers nothing: shallow, `own` (a
+/// common git directory), or one of its directories or alternates inside
+/// a folder of `outside`. An error when there is none.
+fn judged(path: &Path, own: &Path, outside: &[PathBuf]) -> Result<Option<String>> {
+    let mut suffixed = path.as_os_str().to_owned();
+    suffixed.push(".git");
+    let ask = "rev-parse --path-format=absolute --git-dir --git-common-dir --git-path objects \
+               --is-shallow-repository";
+    let mut said = [path, Path::new(&suffixed)]
+        .into_iter()
+        .filter(|dir| dir.is_dir());
+    let said = (said.find_map(|dir| super::run(dir, ask.split_whitespace()).ok()))
+        .ok_or_else(|| anyhow!("{} is no repository", path.display()))?;
+    let lines: Vec<&str> = said.lines().collect();
+    let [git_dir, common, objects, shallow] = lines[..] else {
+        anyhow::bail!("git can't tell what {} is", path.display());
+    };
+    let objects = Path::new(objects);
+    let alternates = std::fs::read_to_string(objects.join("info/alternates")).unwrap_or_default();
+    let alternates = (alternates.lines())
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| objects.join(l.trim()));
+    let dirs = [git_dir, common].map(PathBuf::from).into_iter();
+    let goes = (dirs.chain([objects.to_path_buf()]).chain(alternates))
+        .filter_map(|dir| dir.canonicalize().ok())
+        .any(|d| outside.iter().any(|o| d.starts_with(o)));
+    let common = Path::new(common).canonicalize()?;
+    Ok((shallow != "true" && common != own && !goes).then(|| common.display().to_string()))
 }
 
 /// What `git ls-remote --heads --tags` says of `remote` (every line a ref),
@@ -202,7 +289,7 @@ fn ls_remote(repo: &Path, remote: &str) -> Said {
         process::spawn_group(&mut command).map_err(|e| format!("git can't start ({e})"))?;
     // read while it runs: a long list would fill the pipe and stall git
     let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
+        std::thread::Builder::new().spawn(move || {
             let mut text = String::new();
             pipe.map_or(Ok(0), |mut pipe| pipe.read_to_string(&mut text))
                 .map(|_| text)
@@ -210,20 +297,19 @@ fn ls_remote(repo: &Path, remote: &str) -> Said {
     };
     let out = read(child.stdout().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = read(child.stderr().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let (Ok(out), Ok(err)) = (out, err) else {
+        child.stop(true);
+        let _ = child.wait();
+        return Err("no thread can read its answer".to_string());
+    };
     let Some(status) = wait_at_most(&mut child, ASK_SECONDS) else {
         return Err(format!("it didn't answer within {ASK_SECONDS} seconds"));
     };
     let (Ok(Ok(out)), Ok(Ok(err))) = (out.join(), err.join()) else {
         return Err("its answer can't be read".to_string());
     };
-    let oid = |o: &str| o.len() >= 40 && o.bytes().all(|b| b.is_ascii_hexdigit());
     match status.success() {
-        true if out
-            .lines()
-            .all(|l| l.split_once('\t').is_some_and(|(o, _)| oid(o))) =>
-        {
-            Ok(out)
-        }
+        true if only_refs(&out) => Ok(out),
         true => Err("it said what isn't a ref".to_string()),
         false => Err(err
             .lines()
@@ -233,6 +319,27 @@ fn ls_remote(repo: &Path, remote: &str) -> Said {
             .unwrap_or("no stderr")
             .to_string()),
     }
+}
+
+/// Whether each line of `out` is an object and a branch or tag, as `git
+/// ls-remote --heads --tags` prints them, or the peel of the tag before.
+fn only_refs(out: &str) -> bool {
+    let oid = |o: &str| matches!(o.len(), 40 | 64) && o.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut tag = None;
+    out.lines().all(|l| {
+        let Some((o, name)) = l.split_once('\t') else {
+            return false;
+        };
+        let under = |p: &str| name.strip_prefix(p).is_some_and(|n| !n.is_empty());
+        oid(o)
+            && match name.strip_suffix("^{}") {
+                Some(peeled) => tag.take() == Some(peeled),
+                None => {
+                    tag = under("refs/tags/").then_some(name);
+                    tag.is_some() || under("refs/heads/")
+                }
+            }
+    })
 }
 
 /// What `git <args>` in `repo` prints with `input` on its stdin; an error
@@ -296,4 +403,26 @@ pub fn no_prompts<'a>(command: &'a mut Command, repo: &Path) -> &'a mut Command 
         );
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_branches_tags_and_their_peels_are_an_advertisement() {
+        let (a, b) = ("a".repeat(40), "b".repeat(64));
+        let tag = format!("{a}\trefs/tags/v1\n{a}\trefs/tags/v1^{{}}\n");
+        assert!(super::only_refs(&format!(
+            "{a}\trefs/heads/main\n{b}\trefs/heads/x\n{tag}"
+        )));
+        assert!(super::only_refs(""));
+        for bad in [
+            format!("{a}\trefs/pull/17/head"),
+            format!("{a}\trefs/heads/main\n{a}\t"),
+            format!("{a}\trefs/heads/main^{{}}"),
+            format!("{}\trefs/heads/main", "a".repeat(41)),
+            format!("{a} refs/heads/main"),
+        ] {
+            assert!(!super::only_refs(&bad), "{bad}");
+        }
+    }
 }

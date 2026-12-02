@@ -35,8 +35,9 @@ use std::sync::Arc;
                   With --prune, then, or --prune-only, instead of cloning, a repo no .meta.yaml \
                   lists is removed only when git shows \
                   nothing in it that isn't on a remote when checked: no uncommitted or untracked \
-                  files, stashes, commits that no branch or tag of a remote has, tags or other \
-                  refs (notes, refs/wip/...) no remote has by name, or linked worktrees, and no \
+                  files, stashes, commits that no branch or tag of a remote has, tags no remote \
+                  has by name, other refs (notes, refs/wip/...: remotes are asked only for \
+                  branches and tags), or linked worktrees, and no \
                   git repo inside it. It asks each configured remote, fetching nothing (tracking \
                   refs can be stale), and keeps the repo when one can't be asked; one whose \
                   remote has commits it lacks is kept until you fetch, then prune again. A repo \
@@ -461,14 +462,15 @@ impl Leftover {
     }
 }
 
-/// The refs, HEAD and status of the repository at `path`: what changes
-/// when work is added to it.
+/// The refs, HEAD, status and worktrees of the repository at `path`: what
+/// changes when work is added to it.
 fn fingerprint(path: &Path) -> anyhow::Result<String> {
     let head = meta_core::git::lookup(path, ["rev-parse", "--verify", "--quiet", "HEAD"])?;
     let refs = meta_core::git::run(path, ["for-each-ref", "--format=%(objectname) %(refname)"])?;
     let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
     let status = meta_core::git::run(path, status)?;
-    Ok(format!("{head:?}\0{refs}\0{status}"))
+    let worktrees = meta_core::git::run(path, ["worktree", "list", "--porcelain"])?;
+    Ok(format!("{head:?}\0{refs}\0{status}\0{worktrees}"))
 }
 
 /// The first git repository inside the folder `dir` (not `dir` itself): a
@@ -522,5 +524,18 @@ fn report_unlisted(ctx: &Ctx, queue: &CloneQueue, root: &Path, cwd: &Path, recur
             Leftover::Holds(why) => format!("{shown} isn't in .meta.yaml; {why}"),
         };
         ctx.warn(warning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_new_worktree_changes_the_fingerprint() {
+        let sandbox = meta_plugin::testing::isolated!();
+        let repo = sandbox.work().join("repo");
+        sandbox.repo(&repo);
+        let before = super::fingerprint(&repo).unwrap();
+        sandbox.git(&repo, &["worktree", "add", "-q", "--detach", "../wt"]);
+        assert_ne!(super::fingerprint(&repo).unwrap(), before);
     }
 }

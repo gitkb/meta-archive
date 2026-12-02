@@ -337,13 +337,13 @@ fn branch_fate(git_dir: &std::path::Path, branch: &str, preview: bool) -> Branch
             return Ok(BranchFate::Gone);
         };
         let covered: Vec<&str> = (refs.iter())
-            .filter(|r| r.name != full && !r.name.starts_with("refs/remotes/"))
+            .filter(|r| r.covers && r.name != full && !r.name.starts_with("refs/remotes/"))
             .map(|r| r.oid.as_str())
             .collect();
         let mut unique = unpushed::only_here(git_dir, &[&tip.oid], &covered)?;
         let mut lacking = String::new();
         if !unique.is_empty() {
-            let live = unpushed::advertised(git_dir, &unpushed::Asked::default())?;
+            let live = unpushed::advertised(repo_of(git_dir), &unpushed::Asked::default())?;
             let covered = [covered, live.oids.iter().map(String::as_str).collect()].concat();
             unique = unpushed::only_here(git_dir, &[&tip.oid], &covered)?;
             lacking = live.hint("delete it with git branch -d");
