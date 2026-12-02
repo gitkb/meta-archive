@@ -229,7 +229,7 @@ meta-workspace/SKILL.md 8f02acdc5701d1df2c9fa8ca86b3f81e7797f1dc
 meta-safety/SKILL.md ed4a894abe9799ad3f39218e674a4dfc04d0130f
 meta-safety/SKILL.md 21305bd54631389dfa7131868c3503d422ef39c1
 meta-safety/SKILL.md 8310fd14f7bd2071d9b79adb0ba0bb2b1fd332d8
-meta-safety/SKILL.md 495d56eee68c710794e3346845fd8d6fe9fc9f88
+meta-safety/SKILL.md 826b07b91e4136442a7462e49a9f17bbd1af1020
 meta-exec/SKILL.md 4c7ec0457959405af75c80e9f95d3350beec2a93
 meta-exec/SKILL.md ff7f389b40d47f529a9c25db24ecba45dab87017
 meta-exec/SKILL.md 06aeff4328ae7fbcdc4d200eedae3e6056b223f9
