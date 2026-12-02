@@ -895,6 +895,23 @@ mod tests {
     fn repo_holds_counts_only_what_a_remote_has_now() {
         let sandbox = meta_plugin::testing::isolated!();
         let (repo, remote) = pushed_clone(&sandbox);
+        // the remote moved on: kept until fetched
+        let tmp = repo.parent().unwrap();
+        sandbox.git(tmp, &["clone", "-q", "remote.git", "other"]);
+        sandbox.git(
+            &tmp.join("other"),
+            &["commit", "-q", "--allow-empty", "-m", "2"],
+        );
+        sandbox.git(&tmp.join("other"), &["push", "-q"]);
+        let held = repo_holds(&repo, Some(&unpushed::Asked::default())).unwrap();
+        assert!(
+            held.join("").contains("git fetch, then prune again"),
+            "{held:?}"
+        );
+        sandbox.git(&repo, &["fetch", "-q"]);
+        assert!(repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .is_empty());
         sandbox.git(&repo, &["switch", "-q", "-c", "feat"]);
         sandbox.git(&repo, &["commit", "-q", "--allow-empty", "-m", "only copy"]);
         sandbox.git(&repo, &["push", "-q", "origin", "feat"]);
@@ -937,16 +954,26 @@ mod tests {
         let tmp = repo.parent().unwrap();
         let shared = tmp.join("shared.git");
         let at = |dir: &Path| dir.to_str().unwrap().to_string();
-        sandbox.git(
-            tmp,
-            &["clone", "-q", "--bare", "--shared", "repo", "shared.git"],
-        );
+        let share = |from, to| sandbox.git(tmp, &["clone", "-q", "--bare", "--shared", from, to]);
+        share("repo", "shared.git");
+        share("shared.git", "shared2.git");
+        share("repo", "quoted.git");
+        share("repo", "unread.git");
+        // an alternates file that can't be read
+        let unread = tmp.join("unread.git/objects/info/alternates");
+        std::fs::remove_file(&unread).unwrap();
+        std::fs::create_dir(&unread).unwrap();
+        // an alternate as git C-quotes it
+        let objects = at(&repo.join(".git/objects")).replace('\\', "\\\\");
+        let alternates = tmp.join("quoted.git/objects/info/alternates");
+        std::fs::write(alternates, format!("\"{objects}\"\n")).unwrap();
         let file = format!("file://{}", at(&repo));
-        sandbox.git(
-            tmp,
-            &["clone", "-q", "--bare", "--depth=1", &file, "shallow.git"],
-        );
+        let clone = |how, to| sandbox.git(tmp, &["clone", "-q", "--bare", how, &file, to]);
+        clone("--depth=1", "shallow.git");
+        sandbox.git(&repo, &["config", "uploadpack.allowFilter", "true"]);
+        clone("--filter=blob:none", "partial.git");
         sandbox.git(&repo, &["init", "-q", "--bare", ".git/backup.git"]);
+        sandbox.git(&repo, &["init", "-q", "--bare", ".git/b "]);
         let url_path = at(tmp).replace('\\', "/");
         let cases = [
             // itself, %-encoded, then another URL git doesn't use
@@ -959,12 +986,18 @@ mod tests {
             ],
             // a bare repo in its .git, named without the suffix
             vec![".git/backup".into()],
+            // one whose name ends in a space
+            vec![".git/b ".into()],
             // a URL git rewrites to itself
             vec!["https://x.invalid/b".into()],
-            // a repo outside that borrows its objects
+            // a repo outside that borrows its objects, or borrows from one
             vec![at(&shared)],
-            // a shallow one: what it has can't be told
+            vec![at(&tmp.join("shared2.git"))],
+            vec![at(&tmp.join("quoted.git"))],
+            vec![at(&tmp.join("unread.git"))],
+            // a shallow or partial one: what it has can't be told
             vec![at(&tmp.join("shallow.git"))],
+            vec![at(&tmp.join("partial.git"))],
         ];
         let rewrite = format!("url.{}.insteadOf", at(&repo));
         sandbox.git(&repo, &["config", &rewrite, "https://x.invalid/b"]);
@@ -973,7 +1006,7 @@ mod tests {
             for url in &urls {
                 sandbox.git(&repo, &["config", "--add", "remote.origin.url", url]);
             }
-            if urls[0] == ".git/backup" {
+            if urls[0].starts_with(".git/b") {
                 sandbox.git(&repo, &["push", "-q", "origin", "feat"]);
             }
             let held = repo_holds(
@@ -986,6 +1019,15 @@ mod tests {
                 "{urls:?}: {held:?}"
             );
         }
+        // this host, which can't be told from the repo itself
+        let url = "http://localhost:9/x.git";
+        sandbox.git(&repo, &["remote", "set-url", "origin", url]);
+        let held = repo_holds(&repo, Some(&unpushed::Asked::default()));
+        let held = format!("{:#}", held.unwrap_err());
+        assert!(
+            held.contains("remote origin can't be asked: it is this host"),
+            "{held}"
+        );
         // a graft makes a pushed commit a child of one only here
         let remote = at(&tmp.join("remote.git"));
         sandbox.git(&repo, &["remote", "set-url", "origin", &remote]);
@@ -1270,6 +1312,15 @@ mod tests {
         sandbox.git(&set, &["push", "-q", "origin", "HEAD:refs/heads/tmp"]);
         sandbox.git(&tmp.join("remote.git"), &["branch", "-q", "-D", "tmp"]);
         sandbox.git(&set, &["update-ref", "refs/worktree/keep", "HEAD"]);
+        // the primary checkout as a remote: its alias of origin/tmp
+        let alias = [
+            "symbolic-ref",
+            "refs/heads/alias",
+            "refs/remotes/origin/tmp",
+        ];
+        sandbox.git(&set, &alias);
+        let root = tmp.join("root");
+        sandbox.git(&set, &["remote", "add", "primary", root.to_str().unwrap()]);
 
         let check = check_worktree_removal(&set).unwrap();
         assert_eq!(

@@ -39,8 +39,11 @@ use std::sync::Arc;
                   has by name, other refs (notes, refs/wip/...: remotes are asked only for \
                   branches and tags), or linked worktrees, and no \
                   git repo inside it. It asks each configured remote, fetching nothing (tracking \
-                  refs can be stale), and keeps the repo when one can't be asked; one whose \
-                  remote has commits it lacks is kept until you fetch, then prune again. A repo \
+                  refs can be stale), and keeps the repo when one can't be asked, as one on \
+                  this machine by URL (localhost, a loopback address) can't; one whose \
+                  remote has commits it lacks is kept until you fetch, then prune again. A \
+                  known limit: a remote that reaches this repository through a host name or \
+                  service meta can't recognise as this machine vouches for it. A repo \
                   that holds anything is kept and named with what it holds; without --prune the \
                   commits are told from the tracking refs, as of the last fetch. Files git \
                   ignores (.env, target/) are deleted with it, and \
