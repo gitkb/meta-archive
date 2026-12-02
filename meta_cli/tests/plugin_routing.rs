@@ -391,6 +391,69 @@ fn envelope(output: &std::process::Output) -> meta_plugin::Envelope {
 }
 
 #[test]
+fn a_plugin_calling_meta_back_ends_at_the_deepest_meta() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.work();
+    workspace(&sandbox, &root);
+    // each call logs the depth it was given, calls meta back (stopping
+    // itself at 20, should meta not) and logs how that call ended
+    let (depths, ends) = (root.join("depths"), root.join("ends"));
+    script(
+        &root.join("bin/meta-deep"),
+        &format!(
+            r#"case "$1" in
+  --meta-plugin-info) echo '{{"name":"deep","version":"1","commands":["deep"]}}' ;;
+  --meta-plugin-exec) echo "$META_DEPTH" >> "{depths}"
+    if [ $(wc -l < "{depths}") -lt 20 ]; then "$META_EXE" deep go > /dev/null 2>&1; echo $? >> "{ends}"; fi
+    echo '{{"message":"done"}}' > "$META_RESPONSE" ;;
+esac"#,
+            depths = depths.display(),
+            ends = ends.display()
+        ),
+    );
+    meta(&sandbox, &root, &["deep", "go"]);
+    // 9 metas run a plugin; the 10th ends with 1 before starting one
+    let logged = fs::read_to_string(&depths).unwrap();
+    assert_eq!(
+        logged.lines().collect::<Vec<_>>(),
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    );
+    let ended = fs::read_to_string(&ends).unwrap();
+    assert_eq!(
+        ended.lines().collect::<Vec<_>>(),
+        ["1", "0", "0", "0", "0", "0", "0", "0", "0"]
+    );
+    // a refused or unreadable depth is the failed Envelope under --json
+    for (depth, stream) in [("9", false), ("x", true)] {
+        let out = sandbox
+            .command(env!("CARGO_BIN_EXE_meta"))
+            .args([
+                if stream { "--json-stream" } else { "--json" },
+                "deep",
+                "go",
+            ])
+            .current_dir(&root)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("META_DEPTH", depth)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{depth}");
+        let line: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let got = if stream { &line["envelope"] } else { &line };
+        assert_eq!(got["success"], false, "{line}");
+        let message = got["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("META_DEPTH") || message.contains("deeper than 8"),
+            "{line}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&depths).unwrap(), logged);
+}
+
+#[test]
 fn every_kind_of_answer_is_one_envelope_under_json() {
     let sandbox = Sandbox::new();
     let root = sandbox.work();
