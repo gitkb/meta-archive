@@ -8,7 +8,7 @@ use meta_plugin::display::{escape, escape_path, program_output};
 use std::path::{Path, PathBuf};
 
 use super::git_ops::remove_worktree_repos;
-use meta_core::git::git;
+use meta_core::git::{git, unpushed};
 use meta_core::gitdir;
 use meta_core::set_record::{self as record, SetRecord};
 
@@ -144,9 +144,10 @@ pub fn check_worktree_removal(wt_dir: &Path) -> Result<RemovalCheck> {
     check.blockers.sort();
 
     let paths: Vec<PathBuf> = check.members.iter().map(|m| m.path.clone()).collect();
+    let asked = unpushed::Asked::new(std::slice::from_ref(&set));
     for member in &paths {
         let label = relative_label(wt_dir, member);
-        match unsaved_work(member, &paths) {
+        match unsaved_work(member, &paths, Some(&asked)) {
             Ok((found, exact)) => {
                 check
                     .unsaved
@@ -428,16 +429,20 @@ fn scan(
 
 /// What deleting the repository at `repo`, a checkout of its own, would
 /// lose: uncommitted, untracked and hidden files, an operation in progress,
-/// commits and tags on no remote, stashes, and its linked worktrees. Empty
-/// when git shows nothing that isn't on a remote (ignored files aside).
-/// Like `git worktree remove` and `git branch -d`, it counts only what git
-/// keeps: commits only a reflog holds are ones git counts discarded, and
-/// ignored files are disposable. Which tags a remote has only the remote
-/// can say: with `ask` false none is asked, and its tags count as held.
-pub fn repo_holds(repo: &Path, ask: bool) -> Result<Vec<String>> {
+/// commits, tags and other refs on no remote, stashes, and its linked
+/// worktrees. Empty when git shows nothing that isn't on a remote (ignored
+/// files aside). Like `git worktree remove` and `git branch -d`, it counts
+/// only what git keeps: commits only a reflog holds are ones git counts
+/// discarded, and ignored files are disposable. On a remote means a branch
+/// or tag of a configured remote has it when asked (`ask`, see
+/// [`unpushed::advertised`]), and a tag or other ref that isn't a branch
+/// needs the same name and object there. With `ask` None no remote is
+/// asked: what the tracking refs of configured remotes have counts, as of
+/// the last fetch, and tags and other refs count as held.
+pub fn repo_holds(repo: &Path, ask: Option<&unpushed::Asked>) -> Result<Vec<String>> {
     let born = meta_core::git::lookup(repo, ["rev-parse", "--verify", "--quiet", "HEAD"])?;
     let mut found = match born {
-        Some(_) => unsaved_work(repo, &[])?.0,
+        Some(_) => unsaved_work(repo, &[], None)?.0,
         // nothing committed on its branch yet: every file in it is the only copy
         None => {
             let status = ["status", "--porcelain", "--untracked-files=all"];
@@ -452,31 +457,43 @@ pub fn repo_holds(repo: &Path, ask: bool) -> Result<Vec<String>> {
     };
     // Commits on no remote include those on no branch either
     found.retain(|what| !what.ends_with(STRANDED));
-    let mut log = vec!["log", "--oneline", "--branches", "--tags"];
-    log.extend(born.map(|_| "HEAD"));
-    log.extend(["--not", "--remotes"]);
-    let unpushed = meta_core::git::run(repo, log)?;
-    let unpushed: Vec<&str> = unpushed.lines().collect();
+    let refs = unpushed::refs(repo)?;
+    let mut tips: Vec<&str> = refs.iter().map(|r| r.oid.as_str()).collect();
+    tips.extend(born.as_deref());
+    let (live, when) = match ask {
+        Some(asked) => (unpushed::advertised(repo, asked)?, ""),
+        None => (unpushed::fetched(repo, &refs)?, " as of the last fetch"),
+    };
+    let covered: Vec<&str> = live.oids.iter().map(String::as_str).collect();
+    let unpushed = unpushed::only_here(repo, &tips, &covered)?;
     if !unpushed.is_empty() {
         found.push(format!(
-            "{} on no remote: {}",
+            "{} on no remote{when}: {}{}",
             plural(unpushed.len(), "commit"),
-            sample(&unpushed, |line| escape(line).into_owned())
+            sample(&unpushed, |line| escape(line).into_owned()),
+            live.hint("prune again")
         ));
     }
-    let format = "--format=%(objectname)\t%(refname)";
-    let tags = meta_core::git::run(repo, ["for-each-ref", format, "refs/tags"])?;
-    if !tags.is_empty() && !ask {
-        let n = tags.lines().count();
-        found.push(format!("{} no remote was asked about", plural(n, "tag")));
-    } else if !tags.is_empty() {
-        let tags = unpushed_tags(repo, &tags)?;
-        if !tags.is_empty() {
-            found.push(format!(
+    // a tag or other ref needs its name on a remote, a branch its commits
+    let (tags, others): (Vec<_>, Vec<_>) = (refs.iter())
+        .filter(|r| !r.name.starts_with("refs/heads/") && !r.name.starts_with("refs/remotes/"))
+        .filter(|r| !live.refs.contains(&(r.oid.clone(), r.name.clone())))
+        .partition(|r| r.name.starts_with("refs/tags/"));
+    for (what, refs) in [("tag", tags), ("other ref", others)] {
+        let names: Vec<&str> = (refs.iter())
+            .map(|r| r.name.strip_prefix("refs/tags/").unwrap_or(&r.name))
+            .collect();
+        match ask {
+            _ if names.is_empty() => {}
+            None => found.push(format!(
+                "{} no remote was asked about",
+                plural(names.len(), what)
+            )),
+            Some(_) => found.push(format!(
                 "{} on no remote: {}",
-                plural(tags.len(), "tag"),
-                sample(&tags, |name| escape(name).into_owned())
-            ));
+                plural(names.len(), what),
+                sample(&names, |name| escape(name).into_owned())
+            )),
         }
     }
     match meta_core::git::run(repo, ["stash", "list"])?
@@ -502,83 +519,6 @@ pub fn repo_holds(repo: &Path, ask: bool) -> Result<Vec<String>> {
         ));
     }
     Ok(found)
-}
-
-/// How long a remote has to say which tags it has.
-const TAGS_SECONDS: u64 = 10;
-
-/// The tags of `local` (`for-each-ref` lines of the repo at `repo`: object,
-/// tab, ref) that no remote has, by name: a tag no remote has under its
-/// name, pointing at the same object (an annotated tag's own object, with
-/// its message and signature). Nothing here records a remote's tags, as
-/// `refs/remotes` does its branches, so each remote is asked, with no
-/// prompt and for at most [`TAGS_SECONDS`]; one that can't be asked is an
-/// error.
-fn unpushed_tags(repo: &Path, local: &str) -> Result<Vec<String>> {
-    let mut remote_has = std::collections::HashSet::new();
-    for remote in meta_core::git::run(repo, ["remote"])?.lines() {
-        let said = remote_tags(repo, remote).map_err(|why| {
-            anyhow::anyhow!(
-                "remote {} can't be asked which tags it has: {}",
-                escape(remote),
-                escape(&why)
-            )
-        })?;
-        remote_has.extend(said.lines().map(str::to_string));
-    }
-    Ok(local
-        .lines()
-        .filter(|line| !remote_has.contains(*line))
-        .map(|line| {
-            let name = line.split_once('\t').map_or(line, |(_, name)| name);
-            name.strip_prefix("refs/tags/").unwrap_or(name).to_string()
-        })
-        .collect())
-}
-
-/// What `git ls-remote --tags` says of `remote`, or why it can't be told:
-/// git's last line of error output, or that it didn't answer in time.
-fn remote_tags(repo: &Path, remote: &str) -> std::result::Result<String, String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    let mut command = git(repo);
-    command
-        .args(["ls-remote", "--tags", "--", remote])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    super::origin::no_prompts(&mut command, repo);
-    let mut child = meta_plugin::process::spawn_group(&mut command)
-        .map_err(|e| format!("git can't start ({e})"))?;
-    // read while it runs: a long list would fill the pipe and stall git
-    let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut text);
-            }
-            text
-        })
-    };
-    let out = read(child.stdout().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err = read(child.stderr().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let Some(status) = super::origin::wait_at_most(&mut child, TAGS_SECONDS) else {
-        return Err(format!("it didn't answer within {TAGS_SECONDS} seconds"));
-    };
-    let (out, err) = (
-        out.join().unwrap_or_default(),
-        err.join().unwrap_or_default(),
-    );
-    if status.success() {
-        return Ok(out);
-    }
-    Err(err
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("no stderr")
-        .to_string())
 }
 
 /// The files and folders git ignores in the checkout at `repo` (`.env`,
@@ -610,7 +550,11 @@ const STRANDED: &str = "not on any branch, tag or remote";
 
 /// Describe the work in one checkout that deleting it would lose, and return
 /// git's complete output alongside for exact comparison.
-fn unsaved_work(repo: &Path, members: &[PathBuf]) -> Result<(Vec<String>, String)> {
+fn unsaved_work(
+    repo: &Path,
+    members: &[PathBuf],
+    asked: Option<&unpushed::Asked>,
+) -> Result<(Vec<String>, String)> {
     let status = git_bytes(
         repo,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
@@ -667,22 +611,34 @@ fn unsaved_work(repo: &Path, members: &[PathBuf]) -> Result<(Vec<String>, String
         ));
     }
 
-    let commits = git_bytes(
-        repo,
-        &[
-            "rev-list",
-            "HEAD",
-            "--not",
-            "--branches",
-            "--tags",
-            "--remotes",
-        ],
-        "rev-list",
-    )?;
-    let commits = String::from_utf8_lossy(&commits).into_owned();
-    let stranded = commits.lines().count();
+    // On no ref here: only then are remotes asked (`asked`), and what they
+    // say stays out of the re-check, so a flaky remote can't fail it
+    let refs = unpushed::refs(repo)?;
+    let here: Vec<&str> = (refs.iter())
+        .filter(|r| !r.name.starts_with("refs/remotes/"))
+        .map(|r| r.oid.as_str())
+        .collect();
+    let commits = unpushed::only_here(repo, &["HEAD"], &here)?.join("\n");
+    let (mut stranded, mut why) = (commits.lines().count(), String::new());
+    match asked
+        .filter(|_| stranded > 0)
+        .map(|a| unpushed::advertised(repo, a))
+    {
+        Some(Ok(live)) => {
+            let covered = [here, live.oids.iter().map(String::as_str).collect()].concat();
+            stranded = unpushed::only_here(repo, &["HEAD"], &covered)?.len();
+            why = live.hint("check again");
+        }
+        Some(Err(e)) => {
+            why = format!(
+                " ({})",
+                meta_plugin::display::escape_lines(&format!("{e:#}"))
+            )
+        }
+        None => {}
+    }
     if stranded > 0 {
-        found.push(format!("{} {STRANDED}", plural(stranded, "commit")));
+        found.push(format!("{} {STRANDED}{why}", plural(stranded, "commit")));
     }
     // Staged content, which the status codes alone don't show.
     let staged = git_bytes(
@@ -857,7 +813,7 @@ mod tests {
         sandbox.git(&repo, &["init", "-q"]);
         std::fs::write(repo.join("a.txt"), "a").unwrap();
         assert_eq!(
-            repo_holds(&repo, true).unwrap(),
+            repo_holds(&repo, Some(&unpushed::Asked::default())).unwrap(),
             ["a branch with no commits yet, and 1 file"]
         );
 
@@ -869,7 +825,9 @@ mod tests {
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
         sandbox.git(&repo, &["fetch", "-q", "origin"]);
-        assert!(repo_holds(&repo, true).unwrap().is_empty());
+        assert!(repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .is_empty());
 
         // a commit on a local branch only, a stash and a worktree
         sandbox.git(&repo, &["switch", "-q", "-c", "holds-topic"]);
@@ -881,7 +839,9 @@ mod tests {
         // and one on no branch at all, counted once
         sandbox.git(&repo, &["switch", "-q", "--detach"]);
         sandbox.git(&repo, &["commit", "-q", "--allow-empty", "-m", "loose"]);
-        let held = repo_holds(&repo, true).unwrap().join("; ");
+        let held = repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .join("; ");
         assert!(held.contains("2 commits on no remote: "), "{held}");
         assert!(held.contains("mine") && held.contains("loose"), "{held}");
         assert!(held.contains("1 stash"), "{held}");
@@ -901,17 +861,103 @@ mod tests {
         sandbox.git(&repo, &["push", "-q", "origin", "HEAD"]);
         sandbox.git(&repo, &["tag", "-a", "v1", "-m", "pushed"]);
         sandbox.git(&repo, &["push", "-q", "origin", "v1"]);
-        assert!(repo_holds(&repo, true).unwrap().is_empty());
+        assert!(repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .is_empty());
         // on a pushed commit, its own object is on no remote
         sandbox.git(&repo, &["tag", "-a", "v2", "-m", "only here"]);
-        assert_eq!(repo_holds(&repo, true).unwrap(), ["1 tag on no remote: v2"]);
+        assert_eq!(
+            repo_holds(&repo, Some(&unpushed::Asked::default())).unwrap(),
+            ["1 tag on no remote: v2"]
+        );
         // one the remote has under the same name, but another object
         sandbox.git(&repo, &["tag", "-f", "-a", "v1", "-m", "moved"]);
-        let held = repo_holds(&repo, true).unwrap().join("; ");
+        let held = repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .join("; ");
         assert!(held.contains("2 tags on no remote: "), "{held}");
         // a remote that can't be asked: nothing is taken for pushed
         std::fs::remove_dir_all(&remote).unwrap();
-        assert!(repo_holds(&repo, true).is_err());
+        assert!(repo_holds(&repo, Some(&unpushed::Asked::default())).is_err());
+    }
+
+    /// A clone of a new bare remote with one pushed commit on main.
+    fn pushed_clone(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+        let tmp = sandbox.work();
+        let (repo, remote) = (tmp.join("repo"), tmp.join("remote.git"));
+        sandbox.git(&tmp, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        sandbox.git(&tmp, &["clone", "-q", remote.to_str().unwrap(), "repo"]);
+        sandbox.git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        sandbox.git(&repo, &["push", "-q", "origin", "HEAD:main"]);
+        (repo, remote)
+    }
+
+    #[test]
+    fn repo_holds_counts_only_what_a_remote_has_now() {
+        let sandbox = meta_plugin::testing::isolated!();
+        let (repo, remote) = pushed_clone(&sandbox);
+        sandbox.git(&repo, &["switch", "-q", "-c", "feat"]);
+        sandbox.git(&repo, &["commit", "-q", "--allow-empty", "-m", "only copy"]);
+        sandbox.git(&repo, &["push", "-q", "origin", "feat"]);
+        assert!(repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .is_empty());
+        // deleted on the remote, not fetched since: origin/feat is stale
+        sandbox.git(&remote, &["branch", "-q", "-D", "feat"]);
+        let held = repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .join("; ");
+        assert!(held.contains("1 commit on no remote: "), "{held}");
+        assert!(held.contains("only copy"), "{held}");
+        // a tracking ref of a remote that is no longer configured
+        sandbox.git(&repo, &["push", "-q", "origin", "feat"]);
+        let tree = sandbox.git(&repo, &["write-tree"]);
+        let ghost = sandbox.git(
+            &repo,
+            &["commit-tree", "-p", "HEAD", "-m", "ghost", tree.trim()],
+        );
+        sandbox.git(
+            &repo,
+            &["update-ref", "refs/remotes/gone/topic", ghost.trim()],
+        );
+        let held = repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .join("; ");
+        assert!(
+            held.contains("1 commit on no remote: ") && held.contains("ghost"),
+            "{held}"
+        );
+    }
+
+    #[test]
+    fn repo_holds_counts_every_ref() {
+        let sandbox = meta_plugin::testing::isolated!();
+        let (repo, _) = pushed_clone(&sandbox);
+        let tree = sandbox.git(&repo, &["write-tree"]);
+        let wip = sandbox.git(
+            &repo,
+            &["commit-tree", "-p", "HEAD", "-m", "wip", tree.trim()],
+        );
+        sandbox.git(&repo, &["update-ref", "refs/wip/x", wip.trim()]);
+        sandbox.git(&repo, &["notes", "add", "-m", "a note", "HEAD"]);
+        let held = repo_holds(&repo, Some(&unpushed::Asked::default()))
+            .unwrap()
+            .join("; ");
+        assert!(held.contains("wip"), "{held}");
+        assert!(held.contains("refs/wip/x"), "{held}");
+        assert!(held.contains("refs/notes/commits"), "{held}");
+    }
+
+    #[test]
+    fn repo_holds_names_a_remote_that_cannot_be_asked() {
+        let sandbox = meta_plugin::testing::isolated!();
+        let (repo, remote) = pushed_clone(&sandbox);
+        std::fs::remove_dir_all(&remote).unwrap();
+        let err = format!(
+            "{:#}",
+            repo_holds(&repo, Some(&unpushed::Asked::default())).unwrap_err()
+        );
+        assert!(err.contains("remote origin can't be asked"), "{err}");
     }
 
     #[test]

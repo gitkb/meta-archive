@@ -34,11 +34,15 @@ use std::sync::Arc;
                   them.\n\n\
                   With --prune, then, or --prune-only, instead of cloning, a repo no .meta.yaml \
                   lists is removed only when git shows \
-                  nothing in it that isn't on a remote: no uncommitted or untracked files, \
-                  stashes, commits on a branch or tag that no remote has, tags no remote has \
-                  (it asks each remote, and keeps the repo when one can't be asked), or linked worktrees, \
-                  and no git repo inside it. A repo that holds anything is kept and named with \
-                  what it holds. Files git ignores (.env, target/) are deleted with it, and \
+                  nothing in it that isn't on a remote when checked: no uncommitted or untracked \
+                  files, stashes, commits that no branch or tag of a remote has, tags or other \
+                  refs (notes, refs/wip/...) no remote has by name, or linked worktrees, and no \
+                  git repo inside it. It asks each configured remote, fetching nothing (tracking \
+                  refs can be stale), and keeps the repo when one can't be asked; one whose \
+                  remote has commits it lacks is kept until you fetch, then prune again. A repo \
+                  that holds anything is kept and named with what it holds; without --prune the \
+                  commits are told from the tracking refs, as of the last fetch. Files git \
+                  ignores (.env, target/) are deleted with it, and \
                   named first; commits only a reflog holds are not kept, as git counts them \
                   discarded. Folders that are no git repo of their own, links, and the projects \
                   a .meta.yaml lists are never removed."
@@ -177,6 +181,8 @@ pub(crate) fn execute(
     }
     let (mut removed, mut kept, mut failed_removals) = (0, 0, 0);
     if prunes {
+        // one answer per remote URL; a remote inside any of them covers nothing
+        let asked = meta_core::git::unpushed::Asked::new(&outcome.unlisted);
         for path in &outcome.unlisted {
             let shown = shown(path, cwd);
             // what is deleted along with it is said, in the preview too
@@ -184,12 +190,20 @@ pub(crate) fn execute(
                 Some(ignored) => format!("nothing unpushed; {ignored} deleted with it"),
                 None => "nothing unpushed".to_string(),
             };
-            let (action, reason) = match Leftover::of(path, root, true) {
-                Leftover::Removable(ignored) if preview => {
+            let (action, reason) = match Leftover::of(path, root, Some(&asked)) {
+                Leftover::Removable(ignored, _) if preview => {
                     say(format!("Would remove {shown} ({})", note(&ignored)))?;
                     ("removed", ignored.as_ref().map(|_| note(&ignored)))
                 }
-                Leftover::Removable(ignored) => match std::fs::remove_dir_all(path) {
+                // what changed since it was checked is checked again
+                Leftover::Removable(_, ref checked)
+                    if fingerprint(path).ok().as_ref() != Some(checked) =>
+                {
+                    let why = "it changed after it was checked; prune again".to_string();
+                    say(format!("{} {shown}: {why}", "Kept".yellow()))?;
+                    ("kept", Some(why))
+                }
+                Leftover::Removable(ignored, _) => match std::fs::remove_dir_all(path) {
                     Ok(()) => {
                         say(format!(
                             "{} {shown} ({})",
@@ -380,17 +394,18 @@ enum Leftover {
     /// Nothing git shows that isn't on a remote, maybe with files git
     /// ignores ("ignored files: .env, target/"). Those are deleted with it,
     /// as `git worktree remove` deletes them: ignoring a file says it isn't
-    /// work. They are named, so none goes unseen.
-    Removable(Option<String>),
+    /// work. They are named, so none goes unseen. And its [`fingerprint`]
+    /// from before the check.
+    Removable(Option<String>, String),
     /// What it holds, or why it isn't deleted
     Holds(String),
 }
 
 impl Leftover {
     /// The repository at `path`, a leftover in the workspace at `root`;
-    /// `ask`: whether its remotes are asked which of its tags they have
-    /// (with false, its tags count as held).
-    fn of(path: &Path, root: &Path, ask: bool) -> Self {
+    /// `ask`: its remotes are asked what they have (see
+    /// [`crate::worktree::safety::repo_holds`]).
+    fn of(path: &Path, root: &Path, ask: Option<&meta_core::git::unpushed::Asked>) -> Self {
         let real = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let inside = real(path);
         if path
@@ -425,11 +440,13 @@ impl Leftover {
             Ok(None) => {}
             Err(e) => return Self::Holds(format!("it can't be searched ({e})")),
         }
-        let held = crate::worktree::safety::repo_holds(path, ask)
-            .and_then(|held| Ok((held, crate::worktree::safety::repo_ignored(path)?)));
+        let held = fingerprint(path).and_then(|checked| {
+            let held = crate::worktree::safety::repo_holds(path, ask)?;
+            Ok((held, crate::worktree::safety::repo_ignored(path)?, checked))
+        });
         match held {
-            Ok((held, ignored)) if held.is_empty() => Self::Removable(ignored),
-            Ok((held, ignored)) => Self::Holds(format!(
+            Ok((held, ignored, checked)) if held.is_empty() => Self::Removable(ignored, checked),
+            Ok((held, ignored, _)) => Self::Holds(format!(
                 "it holds {}",
                 held.into_iter()
                     .chain(ignored)
@@ -442,6 +459,16 @@ impl Leftover {
             )),
         }
     }
+}
+
+/// The refs, HEAD and status of the repository at `path`: what changes
+/// when work is added to it.
+fn fingerprint(path: &Path) -> anyhow::Result<String> {
+    let head = meta_core::git::lookup(path, ["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    let refs = meta_core::git::run(path, ["for-each-ref", "--format=%(objectname) %(refname)"])?;
+    let status = ["status", "--porcelain", "-z", "--untracked-files=all"];
+    let status = meta_core::git::run(path, status)?;
+    Ok(format!("{head:?}\0{refs}\0{status}"))
 }
 
 /// The first git repository inside the folder `dir` (not `dir` itself): a
@@ -483,12 +510,12 @@ fn report_unlisted(ctx: &Ctx, queue: &CloneQueue, root: &Path, cwd: &Path, recur
     };
     for path in queue.outcome().unlisted {
         let shown = shown(&path, cwd);
-        // a warning contacts no remote: --prune asks them about tags
-        let warning = match Leftover::of(&path, root, false) {
-            Leftover::Removable(None) => {
+        // a warning contacts no remote: --prune asks them
+        let warning = match Leftover::of(&path, root, None) {
+            Leftover::Removable(None, _) => {
                 format!("{shown} isn't in .meta.yaml (nothing unpushed; {prune} removes it)")
             }
-            Leftover::Removable(Some(ignored)) => format!(
+            Leftover::Removable(Some(ignored), _) => format!(
                 "{shown} isn't in .meta.yaml (nothing unpushed; {prune} removes it, and its \
                  {ignored})"
             ),
